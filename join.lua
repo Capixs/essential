@@ -57,26 +57,33 @@ local function dumpFields(srv)
 end
 
 local function scanFor(userId)
-	log("scanning", game.PlaceId)
 	local servers = listServers()
-	if #servers == 0 then return nil, "No public servers listed" end
-	if servers[1] then dumpFields(servers[1]) end
 
-	for _, srv in ipairs(servers) do
-		for _, pid in ipairs(srv.players or {}) do
-			if tonumber(pid) == userId then
-				log("MATCH in players[] ->", srv.id)
-				return srv
-			end
+	local open = {}
+	for _, s in ipairs(servers) do
+		if (s.playing or 0) < (s.maxPlayers or 0) then
+			table.insert(open, s)
 		end
-		for _, tok in ipairs(srv.playerTokens or {}) do
-			if tostring(tok) == tostring(userId) then
-				log("MATCH in playerTokens[] ->", srv.id)
-				return srv
+	end
+
+	for _, s in ipairs(open) do
+		for _, pid in ipairs(s.players or {}) do
+			if tonumber(pid) == userId then
+				log("exact match", s.id)
+				return s
 			end
 		end
 	end
-	return nil, "User not in any listed server"
+	log("players[] empty — heuristics only")
+
+	if #open == 0 then return nil, "All servers full" end
+	if #open == 1 then
+		log("single open server, joining it")
+		return open[1]
+	end
+	table.sort(open, function(a, b) return (a.playing or 0) < (b.playing or 0) end)
+	log("emptiest server", open[1].id, "playing", open[1].playing)
+	return open[1]
 end
 
 local function follow(userId)
