@@ -1,75 +1,143 @@
--- Join by UserId — paste into your executor and execute
+-- Join by UserId — console-instrumented
 local Players = game:GetService("Players")
 local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
 
-local function notify(text)
-	if notify and notify ~= text then end
-	if syn and syn.toast then pcall(syn.toast, text) end
-end
+local TAG = "[JoinByUID] "
+local function log(...) print(TAG, ...) end
+local function warnf(...) warn(TAG, ...) end
 
--- Resolve the server a user is currently in
-local function getTargetInstance(userId)
-	local url = "https://assetgame.roblox.com/game/PlaceLauncher.ashx"
-		.. "?request=RequestFollowUser&userId=" .. tostring(userId)
-	local ok, res = pcall(function()
-		return game:HttpGet(url, true)
-	end)
-	if not ok then return nil, "HTTP error: " .. tostring(res) end
-
-	local ok2, data = pcall(function() return HttpService:JSONDecode(res) end)
-	if not ok2 or type(data) ~= "table" then return nil, "Bad response" end
-	if not data.jobId or data.jobId == "" then
-		return nil, data.message or "Not in a joinable server"
+-- Raw HTTP with status code when the executor supports request()
+local function fetch(url)
+	log("GET", url)
+	local fn = request or http_request or (syn and syn.request)
+		or (http and http.request)
+	if fn then
+		local ok, res = pcall(fn, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" then
+			log("status", res.StatusCode, "len", #tostring(res.Body))
+			return res.StatusCode, tostring(res.Body)
+		end
+		warnf("request() threw:", tostring(res))
 	end
-	return data
+	local ok, body = pcall(function() return game:HttpGet(url, true) end)
+	if ok then return nil, body end
+	warnf("HttpGet threw:", tostring(body))
+	return nil, nil
 end
 
--- Fallback: page public servers and match the user against player lists
-local function scanPublicServers(placeId, userId)
-	local ok, uni = pcall(function()
-		return HttpService:JSONDecode(game:HttpGet(
-			"https://apis.roblox.com/universes/v1/places/" .. placeId .. "/universe", true))
-	end)
-	if not ok or not uni.universeId then return nil end
+local function userExists(userId)
+	local code, body = fetch("https://users.roblox.com/v1/users/" .. userId)
+	if code == 200 then
+		local ok, d = pcall(function() return HttpService:JSONDecode(body) end)
+		log("user exists:", ok and d.name or "?")
+		return true
+	end
+	if code == 404 then
+		warnf("no such UserId:", userId)
+		return false
+	end
+	warnf("user check inconclusive, status", tostring(code))
+	return true
+end
 
-	local cursor = ""
-	for _ = 1, 8 do
-		local url = "https://games.roblox.com/v1/games/" .. uni.universeId
-			.. "/servers/Public?limit=100&cursor=" .. cursor
-		local okS, body = pcall(function() return game:HttpGet(url, true) end)
-		if not okS then break end
-		local okD, page = pcall(function() return HttpService:JSONDecode(body) end)
-		if not okD or type(page.data) ~= "table" then break end
+local HOSTS = {
+	"https://www.roblox.com/game/PlaceLauncher.ashx",
+	"https://assetgame.roblox.com/game/PlaceLauncher.ashx",
+}
 
-		for _, srv in ipairs(page.data) do
-			for _, pid in ipairs(srv.players or {}) do
-				if pid == userId then
-					return { jobId = srv.id, placeId = placeId }
-				end
+local function getTargetInstance(userId)
+	for _, host in ipairs(HOSTS) do
+		local url = host .. "?request=RequestFollowUser&userId=" .. userId
+		local code, body = fetch(url)
+		if not body then
+			warnf("no body from", host)
+		else
+			local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+			if not ok or type(data) ~= "table" then
+				warnf("undecodable response:", body:sub(1, 200))
+			elseif data.jobId and data.jobId ~= "" then
+				log("FOUND placeId", data.placeId, "jobId", data.jobId)
+				return data
+			else
+				log("host", host, "-> status", tostring(code),
+					"msg", tostring(data.message), "plStatus", tostring(data.status))
 			end
 		end
-		cursor = page.nextPageCursor
-		if not cursor or cursor == "" then break end
 	end
 	return nil
 end
 
-local function join(userId)
-	userId = tonumber(userId)
-	if not userId then return "Not a valid UserId" end
+local function scanPublicServers(placeId, userId)
+	log("scanning public servers of place", placeId)
+	local _, uniBody = fetch("https://apis.roblox.com/universes/v1/places/"
+		.. placeId .. "/universe")
+	if not uniBody then return nil end
+	local okU, uni = pcall(function() return HttpService:JSONDecode(uniBody) end)
+	if not okU or not uni.universeId then
+		warnf("could not resolve universeId")
+		return nil
+	end
+	log("universeId", uni.universeId)
 
-	local data, err = getTargetInstance(userId)
+	local cursor = ""
+	for page = 1, 8 do
+		local _, body = fetch("https://games.roblox.com/v1/games/" .. uni.universeId
+			.. "/servers/Public?limit=100&cursor=" .. cursor)
+		if not body then break end
+		local ok, p = pcall(function() return HttpService:JSONDecode(body) end)
+		if not ok or type(p.data) ~= "table" then
+			warnf("bad server page", page)
+			break
+		end
+		log("page", page, "servers", #p.data)
+		for _, srv in ipairs(p.data) do
+			for _, pid in ipairs(srv.players or {}) do
+				if pid == tonumber(userId) then
+					log("FOUND in public scan, jobId", srv.id)
+					return { jobId = srv.id, placeId = placeId }
+				end
+			end
+		end
+		cursor = p.nextPageCursor
+		if not cursor or cursor == "" then break end
+	end
+	log("public scan exhausted, no match")
+	return nil
+end
+
+local function join(userId)
+	userId = tostring(userId):gsub("%s", "")
+	if userId == "" then return "Empty UserId" end
+	local asNum = tonumber(userId)
+	if not asNum then
+		warnf("non-numeric input:", userId)
+		return "Not a valid UserId"
+	end
+	log("--- join attempt for", asNum, "---")
+	log("current place", game.PlaceId)
+
+	if not userExists(asNum) then return "UserId does not exist" end
+
+	local data = getTargetInstance(asNum)
 	if not data then
-		data = scanPublicServers(tostring(game.PlaceId), userId)
-		if not data then return err or "Couldn't locate that user" end
+		warnf("follow lookup failed, trying public scan")
+		data = scanPublicServers(tostring(game.PlaceId), asNum)
+	end
+	if not data then
+		warnf("all methods exhausted")
+		return "Couldn't locate (joins off or not in this place)"
 	end
 
+	log("teleporting to", data.placeId, data.jobId)
 	local ok, terr = pcall(function()
 		TeleportService:TeleportToPlaceInstance(tonumber(data.placeId), data.jobId, LocalPlayer)
 	end)
-	if not ok then return "Teleport failed: " .. tostring(terr) end
+	if not ok then
+		warnf("teleport threw:", tostring(terr))
+		return "Teleport failed"
+	end
 	return "Joining..."
 end
 
@@ -87,10 +155,7 @@ frame.BorderSizePixel = 0
 frame.Active = true
 frame.Draggable = true
 frame.Parent = gui
-
-local corner = Instance.new("UICorner")
-corner.CornerRadius = UDim.new(0, 8)
-corner.Parent = frame
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
 
 local box = Instance.new("TextBox")
 box.Size = UDim2.new(1, -16, 0, 30)
@@ -132,7 +197,8 @@ btn.MouseButton1Click:Connect(function()
 	btn.Text = "..."
 	label.Text = "Looking up"
 	task.wait()
-	local msg = join(box.Text)
-	label.Text = msg
+	local ok, msg = pcall(join, box.Text)
+	label.Text = ok and msg or "Errored — see console"
+	if not ok then warnf("uncaught:", tostring(msg)) end
 	btn.Text = "Join"
 end)
